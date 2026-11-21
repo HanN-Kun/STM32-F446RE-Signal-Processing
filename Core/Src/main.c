@@ -23,6 +23,8 @@
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include "test_signal.h"
+#include <math.h>
+#include "fir_coeffs.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -57,9 +59,12 @@ UART_HandleTypeDef huart2;
 #define ADC_BUF  (2 * BLOCK)
 
 uint16_t adc_buf[ADC_BUF];
-volatile uint8_t block_ready = 0;    // 1: ilk yarı doldu, 2: ikinci yarı doldu
+volatile uint8_t block_ready = 0;
 uint32_t block_count = 0;
 char msg[80];
+int16_t filt_out[BLOCK];
+static float fir_buf[FIR_COEFFS_LEN];
+static uint32_t fir_idx = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -79,6 +84,21 @@ static void MX_USART2_UART_Init(void);
 /* USER CODE BEGIN 0 */
 void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc) { block_ready = 1; }
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)     { block_ready = 2; }
+float fir_process_sample(float x)
+{
+    fir_buf[fir_idx] = x;
+
+    float acc = 0.0f;
+    uint32_t idx = fir_idx;
+    for (uint32_t k = 0; k < FIR_COEFFS_LEN; k++)
+    {
+        acc += fir_coeffs[k] * fir_buf[idx];
+        idx = (idx == 0) ? (FIR_COEFFS_LEN - 1) : (idx - 1);
+    }
+
+    fir_idx = (fir_idx + 1 >= FIR_COEFFS_LEN) ? 0 : (fir_idx + 1);
+    return acc;
+}
 /* USER CODE END 0 */
 
 /**
@@ -135,6 +155,12 @@ int main(void)
 	        uint16_t *blk = (block_ready == 1) ? &adc_buf[0] : &adc_buf[BLOCK];
 	        block_ready = 0;
 
+	        for (int i = 0; i < BLOCK; i++)
+	        {
+	            float x = (float)blk[i] - 2048.0f;
+	            filt_out[i] = (int16_t)roundf(fir_process_sample(x));
+	        }
+
 	        uint8_t header[4] = {0xAA, 0x55,
 	                             (uint8_t)(block_count & 0xFF),
 	                             (uint8_t)((block_count >> 8) & 0xFF)};
@@ -142,6 +168,7 @@ int main(void)
 
 	        HAL_UART_Transmit(&huart2, header, 4, 100);
 	        HAL_UART_Transmit(&huart2, (uint8_t*)blk, BLOCK * 2, 500);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)filt_out, BLOCK * 2, 500);
 	    }
   }
   /* USER CODE END 3 */
