@@ -71,6 +71,15 @@ static float32_t fir_state[BLOCK + FIR_COEFFS_LEN - 1];
 static float32_t x_f32[BLOCK];
 static float32_t y_own[BLOCK];       // elle yazdığımız FIR'ın çıkışı
 static float32_t y_cmsis[BLOCK];     // CMSIS FIR'ın çıkışı
+#define WIN_SUM  (BLOCK / 2.0f)          // Hann penceresinin toplamı
+
+arm_rfft_fast_instance_f32 rfft_inst;
+static float32_t win[BLOCK];             // Hann penceresi
+static float32_t x_units[BLOCK];         // 1 birim = 600 sayı
+static float32_t fft_in[BLOCK];
+static float32_t fft_out[BLOCK];
+static float32_t spec_raw[BLOCK / 2 + 1];
+static float32_t spec_filt[BLOCK / 2 + 1];
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -104,6 +113,21 @@ float fir_process_sample(float x)
 
     fir_idx = (fir_idx + 1 >= FIR_COEFFS_LEN) ? 0 : (fir_idx + 1);
     return acc;
+}
+
+void compute_spectrum(const float32_t *x, float32_t *spec)
+{
+    for (int i = 0; i < BLOCK; i++)
+        fft_in[i] = x[i] * win[i];                       // pencereyi uygula
+
+    arm_rfft_fast_f32(&rfft_inst, fft_in, fft_out, 0);   // gerçek FFT
+
+    const float32_t norm = 1.0f / WIN_SUM;
+    spec[0]         = fabsf(fft_out[0]) * norm;          // DC (paketlenmiş formatta ilk eleman)
+    spec[BLOCK / 2] = fabsf(fft_out[1]) * norm;          // Nyquist (ikinci eleman)
+    arm_cmplx_mag_f32(&fft_out[2], &spec[1], BLOCK / 2 - 1);   // diğer binler: gerçek ve sanal kısımlardan genlik
+    for (int k = 1; k < BLOCK / 2; k++)
+        spec[k] *= 2.0f * norm;                          // tek taraflı spektrum
 }
 /* USER CODE END 0 */
 
@@ -151,6 +175,9 @@ int main(void)
   DWT->CYCCNT = 0;
   DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
   arm_fir_init_f32(&fir_inst, FIR_COEFFS_LEN, (float32_t*)fir_coeffs, fir_state, BLOCK);
+  for (int i = 0; i < BLOCK; i++)
+      win[i] = 0.5f - 0.5f * cosf(2.0f * 3.14159265f * i / BLOCK);   // periyodik Hann
+  arm_rfft_fast_init_f32(&rfft_inst, BLOCK);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -162,42 +189,51 @@ int main(void)
     /* USER CODE BEGIN 3 */
 	  if (block_ready)
 	  {
-	      uint16_t *blk = (block_ready == 1) ? &adc_buf[0] : &adc_buf[BLOCK];
-	      block_ready = 0;
+	        uint16_t *blk = (block_ready == 1) ? &adc_buf[0] : &adc_buf[BLOCK];
+	        block_ready = 0;
 
-	      for (int i = 0; i < BLOCK; i++)
-	          x_f32[i] = (float)blk[i] - 2048.0f;
+	        for (int i = 0; i < BLOCK; i++)
+	            x_f32[i] = (float)blk[i] - 2048.0f;
 
-	      uint32_t t0 = DWT->CYCCNT;
-	      for (int i = 0; i < BLOCK; i++)
-	          y_own[i] = fir_process_sample(x_f32[i]);          // elle yazılmış FIR
-	      uint32_t cyc_own = DWT->CYCCNT - t0;
+	        uint32_t t0 = DWT->CYCCNT;
+	        for (int i = 0; i < BLOCK; i++)
+	            y_own[i] = fir_process_sample(x_f32[i]);
+	        uint32_t cyc_own = DWT->CYCCNT - t0;
 
-	      t0 = DWT->CYCCNT;
-	      arm_fir_f32(&fir_inst, x_f32, y_cmsis, BLOCK);        // CMSIS-DSP FIR
-	      uint32_t cyc_cmsis = DWT->CYCCNT - t0;
+	        t0 = DWT->CYCCNT;
+	        arm_fir_f32(&fir_inst, x_f32, y_cmsis, BLOCK);
+	        uint32_t cyc_cmsis = DWT->CYCCNT - t0;
 
-	      float max_diff = 0.0f;
-	      for (int i = 0; i < BLOCK; i++)
-	      {
-	          float d = fabsf(y_own[i] - y_cmsis[i]);
-	          if (d > max_diff) max_diff = d;
-	          filt_out[i] = (int16_t)roundf(y_cmsis[i]);
-	      }
+	        float max_diff = 0.0f;
+	        for (int i = 0; i < BLOCK; i++)
+	        {
+	            float d = fabsf(y_own[i] - y_cmsis[i]);
+	            if (d > max_diff) max_diff = d;
+	            filt_out[i] = (int16_t)roundf(y_cmsis[i]);
+	        }
 
-	      uint8_t header[4] = {0xAA, 0x55,
-	                           (uint8_t)(block_count & 0xFF),
-	                           (uint8_t)((block_count >> 8) & 0xFF)};
-	      block_count++;
+	        t0 = DWT->CYCCNT;
+	        for (int i = 0; i < BLOCK; i++) x_units[i] = x_f32[i] / 600.0f;
+	        compute_spectrum(x_units, spec_raw);              // ham sinyalin spektrumu
+	        for (int i = 0; i < BLOCK; i++) x_units[i] = y_cmsis[i] / 600.0f;
+	        compute_spectrum(x_units, spec_filt);             // filtreli sinyalin spektrumu
+	        uint32_t cyc_fft = DWT->CYCCNT - t0;
 
-	      struct __attribute__((packed)) { uint32_t cyc_own; uint32_t cyc_cmsis; float max_diff; } st =
-	          { cyc_own, cyc_cmsis, max_diff };
+	        uint8_t header[4] = {0xAA, 0x55,
+	                             (uint8_t)(block_count & 0xFF),
+	                             (uint8_t)((block_count >> 8) & 0xFF)};
+	        block_count++;
 
-	      HAL_UART_Transmit(&huart2, header, 4, 100);
-	      HAL_UART_Transmit(&huart2, (uint8_t*)blk, BLOCK * 2, 500);
-	      HAL_UART_Transmit(&huart2, (uint8_t*)filt_out, BLOCK * 2, 500);
-	      HAL_UART_Transmit(&huart2, (uint8_t*)&st, sizeof(st), 100);
-	  }
+	        struct __attribute__((packed)) { uint32_t cyc_own; uint32_t cyc_cmsis; float max_diff; uint32_t cyc_fft; } st =
+	            { cyc_own, cyc_cmsis, max_diff, cyc_fft };
+
+	        HAL_UART_Transmit(&huart2, header, 4, 100);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)blk, BLOCK * 2, 500);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)filt_out, BLOCK * 2, 500);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)&st, sizeof(st), 100);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)spec_raw, sizeof(spec_raw), 500);
+	        HAL_UART_Transmit(&huart2, (uint8_t*)spec_filt, sizeof(spec_filt), 500);
+	    }
   }
   /* USER CODE END 3 */
 }
@@ -434,7 +470,7 @@ static void MX_USART2_UART_Init(void)
 
   /* USER CODE END USART2_Init 1 */
   huart2.Instance = USART2;
-  huart2.Init.BaudRate = 115200;
+  huart2.Init.BaudRate = 230400;
   huart2.Init.WordLength = UART_WORDLENGTH_8B;
   huart2.Init.StopBits = UART_STOPBITS_1;
   huart2.Init.Parity = UART_PARITY_NONE;
