@@ -25,6 +25,7 @@
 #include "test_signal.h"
 #include <math.h>
 #include "fir_coeffs.h"
+#include "arm_math.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -65,6 +66,11 @@ char msg[80];
 int16_t filt_out[BLOCK];
 static float fir_buf[FIR_COEFFS_LEN];
 static uint32_t fir_idx = 0;
+arm_fir_instance_f32 fir_inst;
+static float32_t fir_state[BLOCK + FIR_COEFFS_LEN - 1];
+static float32_t x_f32[BLOCK];
+static float32_t y_own[BLOCK];       // elle yazdığımız FIR'ın çıkışı
+static float32_t y_cmsis[BLOCK];     // CMSIS FIR'ın çıkışı
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -141,6 +147,10 @@ int main(void)
   HAL_TIM_Base_Start(&htim6);                       // DAC tetikleyicisi (10 kHz)
   HAL_ADC_Start_DMA(&hadc1, (uint32_t*)adc_buf, ADC_BUF);
   HAL_TIM_Base_Start(&htim3);                       // ADC tetikleyicisi (1000 Hz)
+  CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;   // çevrim sayacını aç
+  DWT->CYCCNT = 0;
+  DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+  arm_fir_init_f32(&fir_inst, FIR_COEFFS_LEN, (float32_t*)fir_coeffs, fir_state, BLOCK);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -151,25 +161,43 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 	  if (block_ready)
-	    {
-	        uint16_t *blk = (block_ready == 1) ? &adc_buf[0] : &adc_buf[BLOCK];
-	        block_ready = 0;
+	  {
+	      uint16_t *blk = (block_ready == 1) ? &adc_buf[0] : &adc_buf[BLOCK];
+	      block_ready = 0;
 
-	        for (int i = 0; i < BLOCK; i++)
-	        {
-	            float x = (float)blk[i] - 2048.0f;
-	            filt_out[i] = (int16_t)roundf(fir_process_sample(x));
-	        }
+	      for (int i = 0; i < BLOCK; i++)
+	          x_f32[i] = (float)blk[i] - 2048.0f;
 
-	        uint8_t header[4] = {0xAA, 0x55,
-	                             (uint8_t)(block_count & 0xFF),
-	                             (uint8_t)((block_count >> 8) & 0xFF)};
-	        block_count++;
+	      uint32_t t0 = DWT->CYCCNT;
+	      for (int i = 0; i < BLOCK; i++)
+	          y_own[i] = fir_process_sample(x_f32[i]);          // elle yazılmış FIR
+	      uint32_t cyc_own = DWT->CYCCNT - t0;
 
-	        HAL_UART_Transmit(&huart2, header, 4, 100);
-	        HAL_UART_Transmit(&huart2, (uint8_t*)blk, BLOCK * 2, 500);
-	        HAL_UART_Transmit(&huart2, (uint8_t*)filt_out, BLOCK * 2, 500);
-	    }
+	      t0 = DWT->CYCCNT;
+	      arm_fir_f32(&fir_inst, x_f32, y_cmsis, BLOCK);        // CMSIS-DSP FIR
+	      uint32_t cyc_cmsis = DWT->CYCCNT - t0;
+
+	      float max_diff = 0.0f;
+	      for (int i = 0; i < BLOCK; i++)
+	      {
+	          float d = fabsf(y_own[i] - y_cmsis[i]);
+	          if (d > max_diff) max_diff = d;
+	          filt_out[i] = (int16_t)roundf(y_cmsis[i]);
+	      }
+
+	      uint8_t header[4] = {0xAA, 0x55,
+	                           (uint8_t)(block_count & 0xFF),
+	                           (uint8_t)((block_count >> 8) & 0xFF)};
+	      block_count++;
+
+	      struct __attribute__((packed)) { uint32_t cyc_own; uint32_t cyc_cmsis; float max_diff; } st =
+	          { cyc_own, cyc_cmsis, max_diff };
+
+	      HAL_UART_Transmit(&huart2, header, 4, 100);
+	      HAL_UART_Transmit(&huart2, (uint8_t*)blk, BLOCK * 2, 500);
+	      HAL_UART_Transmit(&huart2, (uint8_t*)filt_out, BLOCK * 2, 500);
+	      HAL_UART_Transmit(&huart2, (uint8_t*)&st, sizeof(st), 100);
+	  }
   }
   /* USER CODE END 3 */
 }
